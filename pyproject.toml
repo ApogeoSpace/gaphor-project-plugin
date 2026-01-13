@@ -1,5 +1,5 @@
 [project]
-name = "gaphor_projects_plugin"
+name = "gaphor_project_plugin"
 version = "0.1.0"
 description = "Example (Hello World) service/plugin for Gaphor"
 authors = [
