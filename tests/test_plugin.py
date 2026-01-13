@@ -1,5 +1,5 @@
 import pytest
-from gaphor.application import Application
+from gaphor.application import Applicationgit 
 
 
 @pytest.fixture
@@ -15,6 +15,6 @@ def session(application):
 
 
 def test_hello_world(session):
-    hello_world = session.get_service("hello_world")
+    hello_world = session.get_service("project")
 
     assert hello_world

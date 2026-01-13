@@ -1,19 +1,18 @@
 [project]
-name = "gaphor_helloworld_plugin"
+name = "gaphor_projects_plugin"
 version = "0.1.0"
 description = "Example (Hello World) service/plugin for Gaphor"
 authors = [
-    { name = "Arjan Molenaar", email = "gaphor@gmail.com" },
-    { name = "Dan Yeaw", email = "dan@yeaw.me" },
+    { name = "Paolo Bellagente", email = "p.bellagente@apogeo.space" },
 ]
 readme = "README.md"
 license = "Apache-2.0"
-keywords = ["gaphor", "hello world", "example", "examples"]
+keywords = ["gaphor", "projects", "multimodel"]
 
-requires-python = ">=3.11,<3.13"
+requires-python = ">=3.11,<3.14.3"
 
 [project.entry-points."gaphor.services"]
-"hello_world" = "gaphor_helloworld_plugin:HelloWorldPlugin"
+"projects" = "gaphor_projects_plugin:projectsPlugin"
 
 [tool.poetry]
 requires-poetry = ">=2.0"
