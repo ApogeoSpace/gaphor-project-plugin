@@ -12,7 +12,7 @@ keywords = ["gaphor", "projects", "multimodel"]
 requires-python = ">=3.11,<3.14.3"
 
 [project.entry-points."gaphor.services"]
-"projects" = "gaphor_project_plugin:projectPlugin"
+"projects" = "gaphor_project_plugin:ProjectPlugin"
 
 [tool.poetry]
 requires-poetry = ">=2.0"

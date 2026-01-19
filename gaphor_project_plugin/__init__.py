@@ -10,7 +10,7 @@ from gi.repository import Adw
 log = logging.getLogger(__name__)
 
 
-class HelloWorldPlugin(Service, ActionProvider):
+class ProjectPlugin(Service, ActionProvider):
 
     def __init__(self, main_window, tools_menu):
         self.main_window = main_window
@@ -20,11 +20,11 @@ class HelloWorldPlugin(Service, ActionProvider):
         pass
 
     @action(
-        name="helloworld",
+        name="Project",
         label=gettext("Hello World"),
         tooltip=gettext("Every application should have a Hello world plugin!"),
     )
-    def helloworld_action(self):
+    def project_action(self):
         window = self.main_window.window
 
         dialog = Adw.MessageDialog.new(
