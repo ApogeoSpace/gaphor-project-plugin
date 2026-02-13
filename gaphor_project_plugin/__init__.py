@@ -6,37 +6,50 @@ from gaphor.action import action
 from gaphor.i18n import gettext
 
 from gi.repository import Adw
+from gaphor.core import action, event_handler
+from gaphor.core.modeling.event import ModelReady
+import yaml, logging, os
 
-log = logging.getLogger(__name__)
+class ProjectPlugin(Service, ActionProvider):     # 1.
 
+    def __init__(self, tools_menu, event_manager, element_factory):                  # 2.
+        self.tools_menu = tools_menu
+        self.event_manager = event_manager
+        self.element_factory=element_factory
+        event_manager.subscribe(self.init_project)
+        self.logger = logging.getLogger(__name__)
+        # TODO override save functions from  @action(name="file-save", shortcut="<Primary>s") and  @action(name="file-save-as", shortcut="<Primary><Shift>s")
+        # event_manager.handle(CustomEvent())
 
-class ProjectPlugin(Service, ActionProvider):
+        # tools_menu.add_actions(self)                 # 3.
 
-    def __init__(self, main_window, tools_menu):
-        self.main_window = main_window
-        tools_menu.add_actions(self)
-
-    def shutdown(self):
+    def shutdown(self):                              # 4.
         pass
+        # self.tools_menu.remove_actions(self)
 
-    @action(
-        name="Project",
-        label=gettext("Hello World"),
-        tooltip=gettext("Every application should have a Hello world plugin!"),
+    @action(                                         
+        name="helloworld",
+        label=("Hello world"),
+        tooltip=("Every application…"),
     )
-    def project_action(self):
-        window = self.main_window.window
+    def helloworld_action(self):
+        main_window = self.main_window
+        ...  # gtk code left out
 
-        dialog = Adw.MessageDialog.new(
-            window,
-            gettext("Hello world"),
-        )
-        dialog.set_body(
-            gettext(
-                "Every application should have a Hello world plugin!"
-            )
-        )
-        dialog.add_response("close", gettext("Close"))
-        dialog.set_close_response("close")
+    @event_handler(ModelReady)                            
+    def init_project(self, event: ModelReady):
 
-        dialog.set_visible(True)
+        dir, filename =os.path.split(str(event.filename))
+
+
+        # PROJECTFILENAME = "project.yaml"
+
+        # if file.exists(PROJECTFILENAME):
+        #     with open(PROJECTFILENAME, "r") as f:
+        #         project = yaml.safe_load(f)
+        # else:
+        #     project = {
+        #         "models": [],
+        #         "elements": [],
+        #     }
+        self.logger.info(f"Project Plugin: {event.__dict__} - dir: {dir} - filename: {filename}")
