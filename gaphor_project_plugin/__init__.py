@@ -6,6 +6,7 @@ from pathlib import Path
 
 from gaphor.abc import ActionProvider, Service
 from gaphor.diagram.event import DiagramSelectionChanged
+from gaphor.ui.event import ModelSelectionChanged
 from gaphor.ui.filedialog import save_file_dialog, GAPHOR_FILTER
 from gaphor.storage import save_generator as storage_save_generator
 from gaphor.core.modeling import Diagram
@@ -14,6 +15,7 @@ from gi.repository import Adw, Gio
 from gaphor.core import action, event_handler
 from gaphor.core.modeling.event import ModelReady
 import gaphor.ui.diagrampage as diagrampage
+import gaphor.ui.modelbrowser as modelbrowser
 import gaphor.UML as UML
 
 
@@ -48,12 +50,14 @@ class ProjectPlugin(Service, ActionProvider):     # 1.
         # Track selected package for export action
         self._selected_package_id = None
         event_manager.subscribe(self._on_selection_changed)
+        event_manager.subscribe(self._on_model_browser_selection_changed)
 
         # Patch diagram context menu to add "Export as Library" action
         self._patch_context_menu()
 
     def shutdown(self):                              # 4.
         self.event_manager.unsubscribe(self._on_selection_changed)
+        self.event_manager.unsubscribe(self._on_model_browser_selection_changed)
         self._restore_context_menu()
         self.tools_menu.remove_actions(self)
 
@@ -94,24 +98,41 @@ class ProjectPlugin(Service, ActionProvider):     # 1.
         self.project['elements'][element.id] = model_index
 
     def _patch_context_menu(self):
-        """Monkey-patch the diagram context menu to add 'Export as Library' for packages."""
-        original = diagrampage.popup_model
-        self._original_popup_model = original
+        """Monkey-patch context menus to add 'Export as Library' for packages."""
+        # Patch diagram canvas menu
+        original_dp = diagrampage.popup_model
+        self._original_diagrampage_popup_model = original_dp
 
-        def _patched(element):
-            menu = original(element)
+        def _patched_dp(element):
+            menu = original_dp(element)
             if isinstance(element, UML.Package):
                 part = Gio.Menu.new()
                 part.append("Export as Library", "win.export-package-as-library")
                 menu.append_section(None, part)
             return menu
 
-        diagrampage.popup_model = _patched
+        diagrampage.popup_model = _patched_dp
+
+        # Patch model browser menu
+        original_mb = modelbrowser.popup_model
+        self._original_modelbrowser_popup_model = original_mb
+
+        def _patched_mb(element, modeling_language):
+            menu = original_mb(element, modeling_language)
+            if isinstance(element, UML.Package):
+                part = Gio.Menu.new()
+                part.append("Export as Library", "win.export-package-as-library")
+                menu.append_section(None, part)
+            return menu
+
+        modelbrowser.popup_model = _patched_mb
 
     def _restore_context_menu(self):
-        """Restore the original context menu function."""
-        if hasattr(self, '_original_popup_model'):
-            diagrampage.popup_model = self._original_popup_model
+        """Restore the original context menu functions."""
+        if hasattr(self, '_original_diagrampage_popup_model'):
+            diagrampage.popup_model = self._original_diagrampage_popup_model
+        if hasattr(self, '_original_modelbrowser_popup_model'):
+            modelbrowser.popup_model = self._original_modelbrowser_popup_model
 
     @event_handler(DiagramSelectionChanged)
     def _on_selection_changed(self, event):
@@ -119,6 +140,15 @@ class ProjectPlugin(Service, ActionProvider):     # 1.
         item = event.focused_item
         if item and hasattr(item, 'subject') and isinstance(item.subject, UML.Package):
             self._selected_package_id = item.subject.id
+        else:
+            self._selected_package_id = None
+
+    @event_handler(ModelSelectionChanged)
+    def _on_model_browser_selection_changed(self, event):
+        """Track the currently selected package from the model browser."""
+        element = event.focused_element
+        if isinstance(element, UML.Package):
+            self._selected_package_id = element.id
         else:
             self._selected_package_id = None
 
