@@ -45,7 +45,7 @@ class ProjectPlugin(Service, ActionProvider):     # 1.
         dir, filename =os.path.split(str(event.filename))
         
         self.dir=dir
-        if file.exists(self.PROJECTFILENAME):
+        if os.path.exists(os.path.join(dir, self.PROJECTFILENAME)):
             with open(self.PROJECTFILENAME, "r") as f:
                 self.project = yaml.safe_load(f)
         else:
