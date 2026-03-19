@@ -9,7 +9,7 @@ readme = "README.md"
 license = "Apache-2.0"
 keywords = ["gaphor", "projects", "multimodel"]
 
-requires-python = ">=3.11,<3.14.3"
+requires-python = ">=3.11,<3.15"
 
 [project.entry-points."gaphor.services"]
 "projects" = "gaphor_project_plugin:ProjectPlugin"
