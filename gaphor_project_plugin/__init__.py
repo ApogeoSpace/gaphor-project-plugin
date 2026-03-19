@@ -1,32 +1,60 @@
 import logging
 import gi
+import yaml
+import os
+from pathlib import Path
 
 from gaphor.abc import ActionProvider, Service
-from gaphor.action import action
-from gaphor.i18n import gettext
+from gaphor.diagram.event import DiagramSelectionChanged
+from gaphor.ui.filedialog import save_file_dialog, GAPHOR_FILTER
+from gaphor.storage import save_generator as storage_save_generator
+from gaphor.core.modeling import Diagram
 
-from gi.repository import Adw
+from gi.repository import Adw, Gio
 from gaphor.core import action, event_handler
 from gaphor.core.modeling.event import ModelReady
-import yaml, logging, os
+import gaphor.ui.diagrampage as diagrampage
+import gaphor.UML as UML
+
+
+class _PackageExportAdapter:
+    """Minimal adapter for exporting a set of elements via storage.save_generator."""
+
+    def __init__(self, elements):
+        self._elements = list(elements)
+
+    def __iter__(self):
+        return iter(self._elements)
+
+    def size(self):
+        return len(self._elements)
+
 
 class ProjectPlugin(Service, ActionProvider):     # 1.
 
     def __init__(self, tools_menu, event_manager, element_factory):                  # 2.
         self.tools_menu = tools_menu
         self.event_manager = event_manager
-        self.element_factory=element_factory
+        self.element_factory = element_factory
         event_manager.subscribe(self.init_project)
         self.logger = logging.getLogger(__name__)
-        self.dir=None
-        self.project=None
+        self.dir = None
+        self.project = None
         self.PROJECTFILENAME = "project.yaml"
         # TODO override save functions from  @action(name="file-save", shortcut="<Primary>s") and  @action(name="file-save-as", shortcut="<Primary><Shift>s")
         # event_manager.handle(CustomEvent())
         tools_menu.add_actions(self)
 
+        # Track selected package for export action
+        self._selected_package_id = None
+        event_manager.subscribe(self._on_selection_changed)
+
+        # Patch diagram context menu to add "Export as Library" action
+        self._patch_context_menu()
+
     def shutdown(self):                              # 4.
-        pass
+        self.event_manager.unsubscribe(self._on_selection_changed)
+        self._restore_context_menu()
         self.tools_menu.remove_actions(self)
 
     @action(                                         
@@ -45,7 +73,7 @@ class ProjectPlugin(Service, ActionProvider):     # 1.
         
         self.dir=dir
         if os.path.exists(os.path.join(dir, self.PROJECTFILENAME)):
-            with open(self.PROJECTFILENAME, "r") as f:
+            with open(os.path.join(dir, self.PROJECTFILENAME), "r") as f:
                 self.project = yaml.safe_load(f)
         else:
             self.project = {
@@ -64,3 +92,83 @@ class ProjectPlugin(Service, ActionProvider):     # 1.
 
     def add_element(self, model_index, element):
         self.project['elements'][element.id] = model_index
+
+    def _patch_context_menu(self):
+        """Monkey-patch the diagram context menu to add 'Export as Library' for packages."""
+        original = diagrampage.popup_model
+        self._original_popup_model = original
+
+        def _patched(element):
+            menu = original(element)
+            if isinstance(element, UML.Package):
+                part = Gio.Menu.new()
+                part.append("Export as Library", "win.export-package-as-library")
+                menu.append_section(None, part)
+            return menu
+
+        diagrampage.popup_model = _patched
+
+    def _restore_context_menu(self):
+        """Restore the original context menu function."""
+        if hasattr(self, '_original_popup_model'):
+            diagrampage.popup_model = self._original_popup_model
+
+    @event_handler(DiagramSelectionChanged)
+    def _on_selection_changed(self, event):
+        """Track the currently selected package."""
+        item = event.focused_item
+        if item and hasattr(item, 'subject') and isinstance(item.subject, UML.Package):
+            self._selected_package_id = item.subject.id
+        else:
+            self._selected_package_id = None
+
+    @action(
+        name="export-package-as-library",
+        label="Export as Library",
+        tooltip="Export the selected package as a .gaphor library file",
+    )
+    async def export_package_as_library(self):
+        """Export the selected package as a standalone .gaphor library file."""
+        if not self._selected_package_id:
+            return
+
+        package = self.element_factory.lookup(self._selected_package_id)
+        if package is None:
+            return
+
+        filename = await save_file_dialog(
+            "Export Package as Library",
+            filename=Path(package.name or "library").with_suffix(".gaphor"),
+            filters=GAPHOR_FILTER,
+        )
+        if not filename:
+            return
+
+        elements = self._collect_package_elements(package)
+        with open(filename, "w", encoding="utf-8") as f:
+            for _ in storage_save_generator(f, _PackageExportAdapter(elements)):
+                pass
+
+        self.logger.info(f"Exported '{package.name}' to {filename}")
+
+    def _collect_package_elements(self, package):
+        """Collect the package and all its recursively-owned elements, plus related diagrams."""
+        elements = set()
+        self._collect_recursive(package, elements)
+
+        # Also include diagrams whose owner is within the package namespace
+        for elem in self.element_factory:
+            if isinstance(elem, Diagram) and elem.owner in elements:
+                elements.add(elem)
+                for item in elem.ownedPresentation:
+                    elements.add(item)
+
+        return elements
+
+    def _collect_recursive(self, package, elements):
+        """Recursively collect a package and all its owned elements."""
+        elements.add(package)
+        for owned in package.packagedElement:
+            elements.add(owned)
+            if isinstance(owned, UML.Package):
+                self._collect_recursive(owned, elements)
