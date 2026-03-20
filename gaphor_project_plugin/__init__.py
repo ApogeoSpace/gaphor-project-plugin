@@ -1,4 +1,5 @@
 import logging
+import shutil
 import yaml
 import os
 from pathlib import Path
@@ -14,7 +15,7 @@ import gaphor.storage as storage
 
 from gi.repository import Adw, Gio, Gtk
 from gaphor.core import action, event_handler
-from gaphor.core.modeling.event import ModelReady, ElementDeleted
+from gaphor.core.modeling.event import ModelReady, ElementDeleted, ElementCreated
 import gaphor.ui.diagrampage as diagrampage
 import gaphor.ui.modelbrowser as modelbrowser
 import gaphor.UML as UML
@@ -126,7 +127,7 @@ class ProjectPlugin(Service, ActionProvider):
             clone_dir = self._clone_repository(url, add_as_submodule)
             lib_factory, gaphor_file = self._load_library(clone_dir)
             # Compute path relative to project directory for portability
-            relative_path = str(gaphor_file.relative_to(self.dir))
+            relative_path = gaphor_file.relative_to(self.dir).as_posix()
             project_index = len(self.project["models"])
             self._register_library_elements(lib_factory, project_index)
             self.project["models"].append(relative_path)
@@ -333,6 +334,12 @@ class ProjectPlugin(Service, ActionProvider):
             el._model = self.element_factory
         lib_factory._elements.clear()
 
+        # Notify the UI (model browser) about each newly adopted element.
+        # Writing directly to _elements bypasses ElementFactory.create_as(), which
+        # normally fires ElementCreated. Without this, the browser tree never updates.
+        for el in adopted:
+            self.event_manager.handle(ElementCreated(self.element_factory, el))
+
     @event_handler(ModelReady)
     def init_project(self, event: ModelReady):
         if not event.filename:
@@ -409,7 +416,7 @@ class ProjectPlugin(Service, ActionProvider):
             seen.add(dep_abs)
 
             try:
-                dep_project_rel = str(dep_abs.relative_to(Path(self.dir).resolve()))
+                dep_project_rel = dep_abs.relative_to(Path(self.dir).resolve()).as_posix()
             except ValueError:
                 self.logger.warning(f"Transitive dep outside project dir, skipping: {dep_abs}")
                 continue
@@ -659,7 +666,37 @@ class ProjectPlugin(Service, ActionProvider):
         entries for that index from project['elements'], then decrements all
         indices greater than library_index to keep the list contiguous.
         Also updates _library_roots to reflect the new indices.
+        If the library directory is a git submodule, deinits and removes it;
+        otherwise removes the cloned directory from disk.
         """
+        library_path = self.project["models"][library_index]
+        # The library dir is the parent folder of the .gaphor file (e.g. "my-lib/model.gaphor" → "my-lib")
+        lib_dir_rel = str(Path(library_path).parent)
+        lib_dir_abs = Path(self.dir) / lib_dir_rel
+
+        if lib_dir_rel != ".":
+            # Check if the directory is a registered git submodule
+            is_submodule = subprocess.run(
+                ["git", "-C", self.dir, "submodule", "status", lib_dir_rel],
+                capture_output=True,
+            ).returncode == 0
+
+            if is_submodule:
+                # Deinit, unregister from the index, and clean up the .git/modules entry
+                subprocess.run(
+                    ["git", "-C", self.dir, "submodule", "deinit", "-f", lib_dir_rel],
+                    capture_output=True,
+                )
+                subprocess.run(
+                    ["git", "-C", self.dir, "rm", "-f", lib_dir_rel],
+                    capture_output=True,
+                )
+                shutil.rmtree(Path(self.dir) / ".git" / "modules" / lib_dir_rel, ignore_errors=True)
+                self.logger.info(f"Removed git submodule '{lib_dir_rel}'")
+            elif lib_dir_abs.exists():
+                shutil.rmtree(lib_dir_abs)
+                self.logger.info(f"Removed cloned library directory '{lib_dir_rel}'")
+
         # Remove the library path, then purge its elements and re-index in one pass
         del self.project["models"][library_index]
         self.project["elements"] = {
