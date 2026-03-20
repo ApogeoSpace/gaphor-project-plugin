@@ -16,7 +16,7 @@ A **Gaphor plugin** that extends the Gaphor modeling tool with project managemen
 
 ### Features
 
-**Add Library** (`add_libraray_action` in Tools menu)
+**Add Library** (`add_library_action` in Tools menu)
 - Flow: dialog → git clone/submodule → load into temp factory → merge into main factory → collect transitive deps → save `project.yaml`
 - `_show_add_library_dialog()`: shows `Adw.AlertDialog` with URL entry and submodule checkbox; returns `(url, add_as_submodule)` or `None`; passes `self.main_window.window` (the `Gtk.Window`) to `dialog.choose()` — not `self.main_window` (the service object)
 - `_clone_repository(url, add_as_submodule)`: runs `git submodule add` or `git clone` via `subprocess`; initialises a git repo in `self.dir` if needed; returns `Path` to cloned dir

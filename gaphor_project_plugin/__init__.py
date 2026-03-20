@@ -1,7 +1,7 @@
 import logging
 import shutil
+import subprocess
 import yaml
-import os
 from pathlib import Path
 
 from gaphor.abc import ActionProvider, Service
@@ -9,13 +9,13 @@ from gaphor.diagram.event import DiagramSelectionChanged
 from gaphor.diagram.group import owns
 from gaphor.ui.event import ModelSelectionChanged
 from gaphor.ui.filedialog import save_file_dialog, GAPHOR_FILTER
-from gaphor.storage import save_generator as storage_save_generator
 from gaphor.core.modeling import Diagram, ElementFactory
 import gaphor.storage as storage
 
 from gi.repository import Adw, Gio, Gtk
 from gaphor.core import action, event_handler
 from gaphor.core.modeling.event import ModelReady, ElementDeleted, ElementCreated
+from gaphor.transaction import Transaction
 import gaphor.ui.diagrampage as diagrampage
 import gaphor.ui.modelbrowser as modelbrowser
 import gaphor.UML as UML
@@ -69,6 +69,7 @@ class _PackageExportAdapter:
 
 
 class ProjectPlugin(Service, ActionProvider):
+    PROJECTFILENAME = "project.yaml"
 
     def __init__(self, tools_menu, event_manager, element_factory, modeling_language, main_window, file_manager):
         self.tools_menu = tools_menu
@@ -82,7 +83,6 @@ class ProjectPlugin(Service, ActionProvider):
         self.logger = logging.getLogger(__name__)
         self.dir = None
         self.project = None
-        self.PROJECTFILENAME = "project.yaml"
         tools_menu.add_actions(self)
 
         # Track selected package for export action
@@ -111,7 +111,7 @@ class ProjectPlugin(Service, ActionProvider):
         label="Add Library",
         tooltip="Add a gaphor model as a library",
     )
-    async def add_libraray_action(self):
+    async def add_library_action(self):
         """Add a git-hosted Gaphor model as a library to the current project."""
         if self.project is None or self.dir is None:
             self.logger.warning("Cannot add library: no model is currently loaded.")
@@ -165,8 +165,15 @@ class ProjectPlugin(Service, ActionProvider):
                     dep_factory.shutdown()
 
         # Persist updated project YAML
-        with open(os.path.join(self.dir, self.PROJECTFILENAME), "w") as f:
+        with open(Path(self.dir) / self.PROJECTFILENAME, "w", encoding="utf-8") as f:
             yaml.dump(self.project, f)
+
+        # Install the per-file save patch if not already active.
+        # _patch_file_manager_save is only called from init_project when project.yaml
+        # already existed on disk; the first time a library is added in a session it
+        # would otherwise never be installed, causing all elements to be written to the
+        # main file on the next save.
+        self._patch_file_manager_save()
 
         self.logger.info(f"Added library '{relative_path}' with index {project_index}")
 
@@ -217,9 +224,6 @@ class ProjectPlugin(Service, ActionProvider):
         Returns the Path to the cloned directory.
         Raises subprocess.CalledProcessError on git failure.
         """
-        import shutil
-        import subprocess
-
         # Derive a local directory name from the URL (strip trailing slash and .git suffix)
         repo_name = url.rstrip("/").split("/")[-1].removesuffix(".git")
         clone_dir = Path(self.dir) / repo_name
@@ -257,10 +261,15 @@ class ProjectPlugin(Service, ActionProvider):
                     shutil.rmtree(clone_dir)
                 raise
         else:
-            subprocess.run(
-                ["git", "-C", self.dir, "clone", url, repo_name],
-                check=True,
-            )
+            try:
+                subprocess.run(
+                    ["git", "-C", self.dir, "clone", url, repo_name],
+                    check=True,
+                )
+            except subprocess.CalledProcessError:
+                if clone_dir.exists():
+                    shutil.rmtree(clone_dir)
+                raise
 
         return clone_dir
 
@@ -299,11 +308,17 @@ class ProjectPlugin(Service, ActionProvider):
         for adopting externally-created elements.
         """
         adopted = []
+        # Track colliding elements: map lib_factory Python object id → main_factory element.
+        # Used afterwards to rewire references in adopted elements so they point to the
+        # already-existing main_factory objects rather than the orphaned lib_factory ones.
+        collision_replace: dict[int, object] = {}
         for el in lib_factory:
             if el.id in self.element_factory._elements:
                 # Collision: another library already registered this ID.
                 # Keep the existing entry (first-wins) — silently overwriting would
                 # orphan the first element and corrupt project['elements'] bookkeeping.
+                main_el = self.element_factory._elements[el.id]
+                collision_replace[id(el)] = main_el
                 self.logger.warning(
                     f"Element ID collision for {el.id!r} in library index {project_index}, "
                     f"already registered by library index {self.project['elements'].get(el.id)}. "
@@ -334,23 +349,69 @@ class ProjectPlugin(Service, ActionProvider):
             el._model = self.element_factory
         lib_factory._elements.clear()
 
+        # If there were collisions, adopted elements may hold direct Python object
+        # references (via association attributes stored as _attr_name) to the
+        # orphaned lib_factory versions of those elements. Replace them with the
+        # corresponding main_factory objects so the model browser can find parents.
+        if collision_replace:
+            for el in adopted:
+                for attr, val in list(vars(el).items()):
+                    if id(val) in collision_replace:
+                        # Single association (e.g. _namespace)
+                        object.__setattr__(el, attr, collision_replace[id(val)])
+                    elif isinstance(val, (set, frozenset)) and any(
+                        id(v) in collision_replace for v in val
+                    ):
+                        # To-many association stored as a raw set
+                        new_set = type(val)(
+                            collision_replace.get(id(v), v) for v in val
+                        )
+                        object.__setattr__(el, attr, new_set)
+
         # Notify the UI (model browser) about each newly adopted element.
         # Writing directly to _elements bypasses ElementFactory.create_as(), which
         # normally fires ElementCreated. Without this, the browser tree never updates.
+        #
+        # Fire events in topological order (parents before children): if a child
+        # ElementCreated fires before its parent is in the browser tree, the child
+        # node is either lost or placed at the wrong level in the hierarchy.
+        element_map = {el.id: el for el in adopted}
+        ordered: list = []
+        seen_ids: set = set()
+
+        def _visit(el):
+            if el.id in seen_ids:
+                return
+            seen_ids.add(el.id)
+            ns = getattr(el, 'namespace', None)
+            if ns is not None and hasattr(ns, 'id') and ns.id in element_map:
+                _visit(element_map[ns.id])
+            ordered.append(el)
+
         for el in adopted:
-            self.event_manager.handle(ElementCreated(self.element_factory, el))
+            _visit(el)
+
+        # Wrap in a transaction so the undo manager has an active transaction
+        # when it processes ElementCreated events. Without this it raises
+        # NotInTransactionException and immediately unlinks every adopted element.
+        with Transaction(self.event_manager):
+            for el in ordered:
+                self.event_manager.handle(ElementCreated(self.element_factory, el))
 
     @event_handler(ModelReady)
     def init_project(self, event: ModelReady):
         if not event.filename:
             return
 
-        dir, filename = os.path.split(str(event.filename))
-        self.dir = dir
+        event_path = Path(str(event.filename))
+        model_dir = event_path.parent
+        filename = event_path.name
+        self.dir = str(model_dir)
         self._library_roots = {}
         self._restore_file_manager_save()  # reset on every new model load
-        if os.path.exists(os.path.join(dir, self.PROJECTFILENAME)):
-            with open(os.path.join(dir, self.PROJECTFILENAME), "r") as f:
+        project_yaml = model_dir / self.PROJECTFILENAME
+        if project_yaml.exists():
+            with open(project_yaml, encoding="utf-8") as f:
                 # safe_load returns None on an empty file; default to empty project structure
                 self.project = yaml.safe_load(f) or {"models": [], "elements": {}}
             self._reload_libraries()
@@ -360,8 +421,8 @@ class ProjectPlugin(Service, ActionProvider):
                 "models": [],
                 "elements": {},
             }
-            self.add_model(filename, self.element_factory)
-            with open(os.path.join(self.dir, self.PROJECTFILENAME), "w") as f:
+            self._add_model(filename, self.element_factory)
+            with open(project_yaml, "w", encoding="utf-8") as f:
                 yaml.dump(self.project, f)
         self.logger.info(f"Project Plugin: dir: {self.dir} - filename: {filename} - loaded {len(self.project['models'])} for {len(self.project['elements'])}")
 
@@ -405,7 +466,7 @@ class ProjectPlugin(Service, ActionProvider):
         if not yaml_path.exists():
             return []
 
-        with open(yaml_path) as f:
+        with open(yaml_path, encoding="utf-8") as f:
             lib_project = yaml.safe_load(f) or {}
 
         result = []
@@ -431,12 +492,12 @@ class ProjectPlugin(Service, ActionProvider):
 
         return result
 
-    def add_model(self, model_filename, element_factory):
+    def _add_model(self, model_filename, element_factory):
         self.project["models"].append(model_filename)
         for e in element_factory:
-            self.add_element(0, e)
+            self._add_element(0, e)
 
-    def add_element(self, model_index, element):
+    def _add_element(self, model_index, element):
         self.project['elements'][element.id] = model_index
 
     def _patch_file_manager_save(self):
@@ -457,11 +518,10 @@ class ProjectPlugin(Service, ActionProvider):
 
             # Save each model file using a filtered adapter
             for idx, model_rel_path in enumerate(plugin.project["models"]):
-                if idx == 0:
-                    target_path = filename
-                else:
+                if idx != 0:
                     target_path = Path(plugin.dir) / model_rel_path
                     if not target_path.exists():
+                        plugin.logger.warning(f"Library file not found, skipping save for '{model_rel_path}'")
                         continue
                 file_elements = [
                     e for e in all_elements
@@ -574,7 +634,7 @@ class ProjectPlugin(Service, ActionProvider):
 
         elements = self._collect_package_elements(package)
         with open(filename, "w", encoding="utf-8") as f:
-            for _ in storage_save_generator(f, _PackageExportAdapter(elements)):
+            for _ in storage.save_generator(f, _PackageExportAdapter(elements)):
                 pass
 
         self.logger.info(f"Exported '{package.name}' to {filename}")
@@ -656,7 +716,7 @@ class ProjectPlugin(Service, ActionProvider):
                 del self.project["elements"][el_id]
         else:
             del self.project["elements"][el_id]
-        with open(os.path.join(self.dir, self.PROJECTFILENAME), "w") as f:
+        with open(Path(self.dir) / self.PROJECTFILENAME, "w", encoding="utf-8") as f:
             yaml.dump(self.project, f)
 
     def _remove_library(self, library_index: int) -> None:
@@ -672,9 +732,9 @@ class ProjectPlugin(Service, ActionProvider):
         library_path = self.project["models"][library_index]
         # The library dir is the parent folder of the .gaphor file (e.g. "my-lib/model.gaphor" → "my-lib")
         lib_dir_rel = str(Path(library_path).parent)
-        lib_dir_abs = Path(self.dir) / lib_dir_rel
 
         if lib_dir_rel != ".":
+            lib_dir_abs = Path(self.dir) / lib_dir_rel
             # Check if the directory is a registered git submodule
             is_submodule = subprocess.run(
                 ["git", "-C", self.dir, "submodule", "status", lib_dir_rel],
