@@ -1,5 +1,5 @@
 import pytest
-from gaphor.application import Applicationgit 
+from gaphor.application import Application
 
 
 @pytest.fixture

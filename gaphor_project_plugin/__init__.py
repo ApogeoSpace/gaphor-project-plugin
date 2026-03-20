@@ -14,10 +14,31 @@ import gaphor.storage as storage
 
 from gi.repository import Adw, Gio, Gtk
 from gaphor.core import action, event_handler
-from gaphor.core.modeling.event import ModelReady
+from gaphor.core.modeling.event import ModelReady, ElementDeleted
 import gaphor.ui.diagrampage as diagrampage
 import gaphor.ui.modelbrowser as modelbrowser
 import gaphor.UML as UML
+
+class _ModelSaveAdapter:
+    """Adapter to save only the elements belonging to one model file.
+
+    __iter__ yields only the file's elements; __contains__ covers all elements
+    in the combined factory so cross-file references are preserved as IDs.
+    """
+
+    def __init__(self, file_elements, all_elements_set):
+        self._elements = list(file_elements)
+        self._all = all_elements_set
+
+    def __iter__(self):
+        return iter(self._elements)
+
+    def __contains__(self, element):
+        return element in self._all
+
+    def size(self):
+        return len(self._elements)
+
 
 class _PackageExportAdapter:
     """Adapter for exporting a set of elements via gaphor.storage.save_generator.
@@ -48,12 +69,14 @@ class _PackageExportAdapter:
 
 class ProjectPlugin(Service, ActionProvider):
 
-    def __init__(self, tools_menu, event_manager, element_factory, modeling_language, main_window):
+    def __init__(self, tools_menu, event_manager, element_factory, modeling_language, main_window, file_manager):
         self.tools_menu = tools_menu
         self.event_manager = event_manager
         self.element_factory = element_factory
         self.modeling_language = modeling_language
         self.main_window = main_window
+        self.file_manager = file_manager
+        self._original_fm_save = None
         event_manager.subscribe(self.init_project)
         self.logger = logging.getLogger(__name__)
         self.dir = None
@@ -66,13 +89,19 @@ class ProjectPlugin(Service, ActionProvider):
         event_manager.subscribe(self._on_selection_changed)
         event_manager.subscribe(self._on_model_browser_selection_changed)
 
+        # Track root packages per library index for deletion sync
+        self._library_roots: dict[int, set[str]] = {}
+        event_manager.subscribe(self._on_element_deleted)
+
         # Patch diagram context menu to add "Export as Library" action
         self._patch_context_menu()
 
     def shutdown(self):
+        self._restore_file_manager_save()
         self.event_manager.unsubscribe(self.init_project)
         self.event_manager.unsubscribe(self._on_selection_changed)
         self.event_manager.unsubscribe(self._on_model_browser_selection_changed)
+        self.event_manager.unsubscribe(self._on_element_deleted)
         self._restore_context_menu()
         self.tools_menu.remove_actions(self)
 
@@ -281,6 +310,9 @@ class ProjectPlugin(Service, ActionProvider):
                 )
                 continue
             self.project["elements"][el.id] = project_index
+            # Identify root packages while associations are still intact
+            if isinstance(el, UML.Package) and not el.namespace:
+                self._library_roots.setdefault(project_index, set()).add(el.id)
             # Best-effort: inject project index directly onto element for fast lookup
             try:
                 setattr(el, "project", project_index)
@@ -308,11 +340,14 @@ class ProjectPlugin(Service, ActionProvider):
 
         dir, filename = os.path.split(str(event.filename))
         self.dir = dir
+        self._library_roots = {}
+        self._restore_file_manager_save()  # reset on every new model load
         if os.path.exists(os.path.join(dir, self.PROJECTFILENAME)):
             with open(os.path.join(dir, self.PROJECTFILENAME), "r") as f:
                 # safe_load returns None on an empty file; default to empty project structure
                 self.project = yaml.safe_load(f) or {"models": [], "elements": {}}
             self._reload_libraries()
+            self._patch_file_manager_save()
         else:
             self.project = {
                 "models": [],
@@ -396,6 +431,62 @@ class ProjectPlugin(Service, ActionProvider):
 
     def add_element(self, model_index, element):
         self.project['elements'][element.id] = model_index
+
+    def _patch_file_manager_save(self):
+        """Replace file_manager.save with a version that routes elements per-file."""
+        if self._original_fm_save is not None:
+            return  # already patched
+        self._original_fm_save = self.file_manager.save
+        plugin = self
+        fm = self.file_manager
+
+        async def _patched_save(filename):
+            """Save main model and each library to its own .gaphor file."""
+            if not plugin.project:
+                return await plugin._original_fm_save(filename)
+
+            all_elements = list(plugin.element_factory)
+            all_set = set(all_elements)
+
+            # Save each model file using a filtered adapter
+            for idx, model_rel_path in enumerate(plugin.project["models"]):
+                if idx == 0:
+                    target_path = filename
+                else:
+                    target_path = Path(plugin.dir) / model_rel_path
+                    if not target_path.exists():
+                        continue
+                file_elements = [
+                    e for e in all_elements
+                    if plugin.project["elements"].get(e.id, 0) == idx
+                ]
+                if idx == 0:
+                    # Use original save for the main file: it owns the status window,
+                    # error handling, ModelSaved event, and Notification.
+                    # Temporarily swap element_factory so original_save serialises
+                    # only index-0 elements while still resolving cross-file references
+                    # (cross-file refs are preserved as IDs via __contains__ on all_set).
+                    fm.element_factory = _ModelSaveAdapter(file_elements, all_set)
+                    try:
+                        await plugin._original_fm_save(filename)
+                    finally:
+                        fm.element_factory = plugin.element_factory
+                else:
+                    with target_path.open("w", encoding="utf-8") as out:
+                        for _ in storage.save_generator(out, _ModelSaveAdapter(file_elements, all_set)):
+                            pass
+
+        self.file_manager.save = _patched_save
+
+    def _restore_file_manager_save(self):
+        """Remove the save patch, restoring FileManager to its original behaviour."""
+        if self._original_fm_save is None:
+            return
+        try:
+            del self.file_manager.__dict__['save']
+        except KeyError:
+            pass
+        self._original_fm_save = None
 
     def _patch_context_menu(self):
         """Monkey-patch context menus to add 'Export as Library' for packages."""
@@ -527,3 +618,58 @@ class ProjectPlugin(Service, ActionProvider):
         if isinstance(element, Diagram):
             for item in element.ownedPresentation:
                 elements.add(item)
+
+    @event_handler(ElementDeleted)
+    def _on_element_deleted(self, event) -> None:
+        """Remove deleted library elements from project tracking and save YAML.
+
+        If the deleted element is the last root package of a library, removes the
+        entire library (all its elements and the models entry) and re-indexes.
+        For non-root elements, removes only that element.
+        Does nothing if the element is not tracked. For main-model elements
+        (index 0), removes only their tracking entry.
+        """
+        if not self.project:
+            return
+        el_id = event.element.id
+        if el_id not in self.project["elements"]:
+            return
+        library_index = self.project["elements"][el_id]
+        if library_index == 0:
+            # Main model elements: just clean up the entry, no library removal
+            del self.project["elements"][el_id]
+        elif el_id in self._library_roots.get(library_index, set()):
+            # A root package was deleted — remove it from roots tracking
+            self._library_roots[library_index].discard(el_id)
+            if not self._library_roots[library_index]:
+                # Last root gone → remove the whole library
+                self._remove_library(library_index)
+            else:
+                # Other roots still exist — remove only this element
+                del self.project["elements"][el_id]
+        else:
+            del self.project["elements"][el_id]
+        with open(os.path.join(self.dir, self.PROJECTFILENAME), "w") as f:
+            yaml.dump(self.project, f)
+
+    def _remove_library(self, library_index: int) -> None:
+        """Remove a library and all its elements from project tracking.
+
+        Removes the library path from project['models'], purges all element
+        entries for that index from project['elements'], then decrements all
+        indices greater than library_index to keep the list contiguous.
+        Also updates _library_roots to reflect the new indices.
+        """
+        # Remove the library path, then purge its elements and re-index in one pass
+        del self.project["models"][library_index]
+        self.project["elements"] = {
+            eid: (idx - 1 if idx > library_index else idx)
+            for eid, idx in self.project["elements"].items()
+            if idx != library_index
+        }
+        self._library_roots = {
+            (idx - 1 if idx > library_index else idx): roots
+            for idx, roots in self._library_roots.items()
+            if idx != library_index
+        }
+        self.logger.info(f"Removed library at index {library_index} from project")

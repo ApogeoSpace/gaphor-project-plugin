@@ -9,19 +9,23 @@ A **Gaphor plugin** that extends the Gaphor modeling tool with project managemen
 ## Architecture
 
 ### Plugin Structure
-- **Main class**: `ProjectPlugin(Service, ActionProvider)` — injected by Gaphor's DI with `tools_menu`, `event_manager`, `element_factory`, `modeling_language`, `main_window`
+- **Main class**: `ProjectPlugin(Service, ActionProvider)` — injected by Gaphor's DI with `tools_menu`, `event_manager`, `element_factory`, `modeling_language`, `main_window`, `file_manager`
 - **Entry point**: `pyproject.toml` → `[project.entry-points."gaphor.services"]` → service name `"projects"`
-- **Events**: subscribes via `event_manager.subscribe()`; currently handles `ModelReady`, `DiagramSelectionChanged`, `ModelSelectionChanged`
+- **Events**: subscribes via `event_manager.subscribe()`; handles `ModelReady`, `DiagramSelectionChanged`, `ModelSelectionChanged`, `ElementDeleted`
 - **Actions**: `@action` decorator registers items in the Tools menu; async actions are used for anything involving dialogs or I/O
 
 ### Features
 
 **Add Library** (`add_libraray_action` in Tools menu)
-- Flow: dialog → git clone/submodule → load into temp factory → merge into main factory → save `project.yaml`
+- Flow: dialog → git clone/submodule → load into temp factory → merge into main factory → collect transitive deps → save `project.yaml`
 - `_show_add_library_dialog()`: shows `Adw.AlertDialog` with URL entry and submodule checkbox; returns `(url, add_as_submodule)` or `None`; passes `self.main_window.window` (the `Gtk.Window`) to `dialog.choose()` — not `self.main_window` (the service object)
 - `_clone_repository(url, add_as_submodule)`: runs `git submodule add` or `git clone` via `subprocess`; initialises a git repo in `self.dir` if needed; returns `Path` to cloned dir
 - `_load_library(clone_dir)`: globs for `*.gaphor`, loads into a fresh `ElementFactory` via `gaphor.storage.load`; returns `(lib_factory, gaphor_file_path)`
-- `_register_library_elements(lib_factory, project_index)`: iterates temp factory, records `element.id → project_index` in `self.project['elements']`, writes each element into `self.element_factory._elements` (internal dict — no public adoption API exists); `lib_factory.shutdown()` is called in a `finally` block
+- `_register_library_elements(lib_factory, project_index)`: iterates temp factory, records `element.id → project_index` in `self.project['elements']`, writes each element into `self.element_factory._elements` (internal dict — no public adoption API exists); first-wins collision handling (logs warning, skips); `lib_factory._elements.clear()` before shutdown to prevent unlink through main event_manager
+- `_collect_transitive_deps(lib_dir, seen)`: reads `lib_dir/project.yaml`, resolves transitive dependencies not already in `self.project["models"]`; returns list of `(abs_path, project-rel-str)`; `seen` is pre-seeded with already-registered paths
+
+**Reload on project open** (`_reload_libraries`)
+- Called from `init_project` when `project.yaml` already exists; skips index 0 (already loaded by Gaphor); loads each library into a temp factory and calls `_register_library_elements`
 
 **Export Package as Library** (`export_package_as_library` in context menu)
 - Right-click a `UML.Package` in diagram canvas or model browser → "Export as Library"
@@ -32,9 +36,24 @@ A **Gaphor plugin** that extends the Gaphor modeling tool with project managemen
 - Cycle detection: `if element in elements` check before processing
 - `_PackageExportAdapter` wraps collected elements for `storage.save_generator`; implements `__iter__`, `__contains__`, `size()`; uses dual storage (list for order, set for O(1) containment)
 
+**Save splitting** (`_patch_file_manager_save` / `_restore_file_manager_save`)
+- Installed when `project.yaml` exists; routes index-0 elements to main file, index 1+ to their own files
+- Patch: async closure set as instance attribute on `file_manager`; for index 0 temporarily swaps `fm.element_factory` with `_ModelSaveAdapter` then calls original save (preserves status/error/events); for index 1+ writes directly via `storage.save_generator`
+- Restore: `del self.file_manager.__dict__['save']` exposes original class method; called on every `ModelReady` and `shutdown`
+- `_ModelSaveAdapter`: duck-types `ElementFactory` (`__iter__`, `__contains__`, `size()`); `__contains__` covers all elements (not just the file subset) so cross-file references are preserved as IDs
+
+**Library deletion sync** (`_on_element_deleted` / `_remove_library`)
+- `_on_element_deleted(event)`: handles `ElementDeleted`; if deleted element is a root package and last root of its library → `_remove_library`; otherwise removes only that element entry; saves YAML
+- `_remove_library(library_index)`: removes path from `models`, purges all elements at that index from `elements`, decrements higher indices; updates `_library_roots`
+- `_library_roots: dict[int, set[str]]`: tracks root-package IDs per library index; built during `_register_library_elements`
+
 **Project YAML** (`project.yaml` in the model's directory)
-- Tracks `models` (list of file paths) and `elements` (dict of `element.id → model_index`)
-- Created on first `ModelReady` event; updated when a library is added
+- Tracks `models` (list of file paths, index 0 = main) and `elements` (dict of `element.id → model_index`)
+- Created on first `ModelReady` for a new model; loaded and libraries reloaded on subsequent opens
+
+### Helpers
+- `add_model(model_filename, element_factory)`: appends a path to `self.project["models"]`, returns its index
+- `add_element(model_index, element)`: records `element.id → model_index` in `self.project["elements"]`
 
 ### Key Gaphor Gotchas
 - `main_window` is a service object (`gaphor.ui.mainwindow.MainWindow`), not a widget. Pass `main_window.window` to GTK APIs.
