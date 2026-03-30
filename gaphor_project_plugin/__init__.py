@@ -10,11 +10,12 @@ from gaphor.diagram.group import owns
 from gaphor.ui.event import ModelSelectionChanged
 from gaphor.ui.filedialog import save_file_dialog, GAPHOR_FILTER
 from gaphor.core.modeling import Diagram, ElementFactory
+from gaphor.core.modeling.presentation import Presentation
 import gaphor.storage as storage
 
 from gi.repository import Adw, Gio, Gtk
 from gaphor.core import action, event_handler
-from gaphor.core.modeling.event import ModelReady, ElementDeleted, ElementCreated
+from gaphor.core.modeling.event import ModelReady, ElementDeleted, ElementCreated, DerivedSet
 from gaphor.transaction import Transaction
 import gaphor.ui.diagrampage as diagrampage
 import gaphor.ui.modelbrowser as modelbrowser
@@ -94,6 +95,11 @@ class ProjectPlugin(Service, ActionProvider):
         self._library_roots: dict[int, set[str]] = {}
         event_manager.subscribe(self._on_element_deleted)
 
+        # Track newly-created elements whose namespace is not yet set
+        self._pending_elements: dict[str, object] = {}
+        event_manager.subscribe(self._on_element_created)
+        event_manager.subscribe(self._on_owner_changed)
+
         # Patch diagram context menu to add "Export as Library" action
         self._patch_context_menu()
 
@@ -103,6 +109,8 @@ class ProjectPlugin(Service, ActionProvider):
         self.event_manager.unsubscribe(self._on_selection_changed)
         self.event_manager.unsubscribe(self._on_model_browser_selection_changed)
         self.event_manager.unsubscribe(self._on_element_deleted)
+        self.event_manager.unsubscribe(self._on_element_created)
+        self.event_manager.unsubscribe(self._on_owner_changed)
         self._restore_context_menu()
         self.tools_menu.remove_actions(self)
 
@@ -408,6 +416,7 @@ class ProjectPlugin(Service, ActionProvider):
         filename = event_path.name
         self.dir = str(model_dir)
         self._library_roots = {}
+        self._pending_elements = {}
         self._restore_file_manager_save()  # reset on every new model load
         project_yaml = model_dir / self.PROJECTFILENAME
         if project_yaml.exists():
@@ -542,6 +551,12 @@ class ProjectPlugin(Service, ActionProvider):
                     with target_path.open("w", encoding="utf-8") as out:
                         for _ in storage.save_generator(out, _ModelSaveAdapter(file_elements, all_set)):
                             pass
+
+            # Persist project.yaml so it's always in sync with the saved .gaphor files.
+            # This handles window-close saves: Gaphor prompts to save on close,
+            # which triggers _patched_save, ensuring the YAML is never stale on disk.
+            with open(Path(plugin.dir) / plugin.PROJECTFILENAME, "w", encoding="utf-8") as f:
+                yaml.dump(plugin.project, f)
 
         self.file_manager.save = _patched_save
 
@@ -685,6 +700,48 @@ class ProjectPlugin(Service, ActionProvider):
         if isinstance(element, Diagram):
             for item in element.ownedPresentation:
                 elements.add(item)
+
+    @event_handler(ElementCreated)
+    def _on_element_created(self, event) -> None:
+        """Track newly-created elements in project["elements"] by parent file index."""
+        if not self.project:
+            return
+        element = event.element
+        el_id = element.id
+        # Library elements are pre-registered before their ElementCreated fires; skip them.
+        if el_id in self.project["elements"]:
+            return
+        # Presentation items: affiliate with the same file as their diagram.
+        if isinstance(element, Presentation):
+            diagram = event.diagram
+            if diagram is not None:
+                self.project["elements"][el_id] = self.project["elements"].get(diagram.id, 0)
+            else:
+                self.project["elements"][el_id] = 0
+            return
+        # Model elements: resolve from namespace if already set.
+        namespace = getattr(element, "namespace", None)
+        if namespace is not None:
+            self.project["elements"][el_id] = self.project["elements"].get(namespace.id, 0)
+        else:
+            # Namespace not yet set (race condition from toolbox drag); defer resolution.
+            self._pending_elements[el_id] = element
+            self.project["elements"][el_id] = 0  # provisional default
+
+    @event_handler(DerivedSet)
+    def _on_owner_changed(self, event) -> None:
+        """Update file-index when an element's namespace is set or changes."""
+        if not self.project:
+            return
+        element = event.element
+        el_id = element.id
+        # Only care about elements we're tracking
+        if el_id not in self.project["elements"] and el_id not in self._pending_elements:
+            return
+        namespace = getattr(element, "namespace", None)
+        new_index = self.project["elements"].get(namespace.id, 0) if namespace is not None else 0
+        self.project["elements"][el_id] = new_index
+        self._pending_elements.pop(el_id, None)
 
     @event_handler(ElementDeleted)
     def _on_element_deleted(self, event) -> None:
